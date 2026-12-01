@@ -6,6 +6,8 @@ package com.hongguotv.nativeapp
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -21,6 +23,7 @@ import android.view.*
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.media3.common.*
+import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -30,6 +33,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 import kotlin.math.roundToInt
+
+private const val PLAYBACK_PREPARATION_MILLIS = 20_000L
+private const val FIRST_FRAME_STALL_MILLIS = 20_000L
+private const val FIRST_FRAME_PROGRESS_WINDOW_MILLIS = 3_000L
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class MainActivity : Activity() {
@@ -228,6 +235,13 @@ class MainActivity : Activity() {
     private var seasonBanner: TextView? = null
     private var nextSeasonWork: RelatedWork? = null
     private var seasonSuppressed = false
+    // 下一部：来自红果相关剧单的首个可播剧集，预取后供菜单与自动连播共用。
+    private var nextSeriesCandidate: Series? = null
+    private var nextSeriesFor: String? = null
+    private var nextSeriesScope: RequestScope? = null
+    private var nextSeriesResolved = false
+    private var suppressedNextSeriesId: String? = null
+    private var retryNextSeriesAt = 0L
     private var seasonPending = false
     private var detailAutoplay = true
     private var libraryLoadError: Throwable? = null
@@ -348,6 +362,17 @@ class MainActivity : Activity() {
     private var retryPosition = 0L
     private var requestedAutoplay = true
     private var waitingForFirstFrame = false
+    private var firstFrameWaitSince: Long? = null
+    private var firstFrameBufferedPosition = 0L
+    private var firstFrameRetried = false
+    private data class FirstFrameProgress(
+        val counters: DecoderCounters?,
+        val frames: Int,
+        val videoFrameSequence: Long,
+        val positionMs: Long,
+        val sampledAt: Long,
+    )
+    private var firstFrameProgress: FirstFrameProgress? = null
     private var hideAutoplayOverlay = false
     private var recoveryDisplayActive = false
     private var allowSlowRecovery = false
@@ -407,6 +432,11 @@ class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private var generation = 0
     private var screen = "catalog"
+        set(value) {
+            if (field == value) return
+            field = value
+            applyPlaybackOrientation()
+        }
     private var tab = 0
     private var startupApplied = false
     private var settingsAccountStatus: TextView? = null
@@ -463,6 +493,11 @@ class MainActivity : Activity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var controls: LinearLayout
     private var panel = false
+    private var touchControls = false
+    private var touchSeekBar: SeekBar? = null
+    private var touchExit: TextView? = null
+    private var remotePlaybackGuide: TextView? = null
+    private var touchSeekMediaId: String? = null
     // Consume the entire shortcut press, even when ACTION_DOWN opens a focusable panel.
     private val playerShortcutKeys = mutableSetOf<Int>()
     private var playerBackDownTime: Long? = null
@@ -509,6 +544,7 @@ class MainActivity : Activity() {
                     if (hud.visibility == View.VISIBLE || library.alwaysShowProgress) updatePlaybackText()
                     maybePrefetch()
                     maybePrepareSeason()
+                    maybePrepareSeries()
                     updateSeasonBanner()
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (android.util.Log.isLoggable("HGPlayback", android.util.Log.DEBUG) && now - lastPlaybackDiagnosticAt >= 1000) {
@@ -526,11 +562,14 @@ class MainActivity : Activity() {
                         lastPlaybackDiagnosticAt = now
                     }
                     player?.let { p ->
-                        val frames = p.videoDecoderCounters?.renderedOutputBufferCount
+                        val counters = p.videoDecoderCounters?.also { it.ensureUpdated() }
+                        val videoFrameSequence = playerDiagnostics?.videoFrameSequence ?: 0L
+                        if (recoverStalledFirstFrame(p, now, counters, videoFrameSequence)) return@let
                         if (stallGuard.offer(
                             episodeId = detail?.episodes?.getOrNull(episodeIndex).orEmpty(),
                             now = now,
-                            frames = frames,
+                            frames = counters?.renderedOutputBufferCount,
+                            videoFrameSequence = videoFrameSequence,
                             eligible = playbackReady && !waitingForFirstFrame && !playError &&
                                 pendingSeek == null && p.isPlaying && root.hasWindowFocus() &&
                                 p.playbackState == Player.STATE_READY && p.totalBufferedDuration >= 5000,
@@ -541,7 +580,7 @@ class MainActivity : Activity() {
                             ))
                         }
                     }
-                    if (player?.isPlaying == true && now - lastSaved > 5000) {
+                    if (!waitingForFirstFrame && player?.isPlaying == true && now - lastSaved > 5000) {
                         saveProgress()
                         lastSaved = now
                     }
@@ -642,6 +681,9 @@ class MainActivity : Activity() {
         artwork = ArtworkLoader(this)
         tvTools = TvTools(this)
         root = FrameLayout(this).apply { background = TvVisual.backdrop(this@MainActivity) }
+        root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) applyVideoRotation()
+        }
         setContentView(root)
         CodecCapabilities.init(this)
         CodecCapabilities.logDeviceCapabilities()
@@ -1252,9 +1294,12 @@ class MainActivity : Activity() {
             }
         } else if (tab > 2) {
             val personalTabs = row()
-            listOf(3 to "收藏", 4 to "观看历史", 5 to "预约").forEach { (index, label) ->
+            val sectionTabs = listOf(3 to "收藏", 4 to "观看历史", 5 to "预约").map { (index, label) ->
                 addButton(personalTabs, label, index == tab) { switchTab(index) }
             }
+            val headingUpTarget = sectionTabs.last().id
+            personalTabs.addView(Space(this), lp(0, 1).apply { weight = 1f })
+            addButton(personalTabs, "退出应用") { confirmExit() }.isFocusableInTouchMode = false
             container.addView(personalTabs)
             val heading = row().apply { setPadding(0, dp(4), 0, dp(4)) }
             heading.addView(
@@ -1272,7 +1317,7 @@ class MainActivity : Activity() {
             if (isFavorites())
                 favoriteCheck =
                     addButton(heading, "检查更新") { favoriteMonitor.check(force = true) }
-                        .apply { nextFocusUpId = nav[tab].id }
+                        .apply { nextFocusUpId = headingUpTarget }
             if (isHistory() && library.history().isNotEmpty()) {
                 historyManage =
                     addButton(heading, "管理本机记录") {
@@ -1295,7 +1340,7 @@ class MainActivity : Activity() {
                                 }
                             }
                         }
-                        .apply { nextFocusUpId = nav[tab].id }
+                        .apply { nextFocusUpId = headingUpTarget }
             }
             if (accountCatalog()) {
                 historyManage =
@@ -1312,9 +1357,9 @@ class MainActivity : Activity() {
                             if (!cloudAccount.signedIn) cloudAccount.show()
                             else refreshAccountSection()
                         }
-                        .apply { nextFocusUpId = nav[tab].id }
+                        .apply { nextFocusUpId = headingUpTarget }
                 addButton(heading, "账号管理") { cloudAccount.show() }
-                    .apply { nextFocusUpId = nav[tab].id }
+                    .apply { nextFocusUpId = headingUpTarget }
             }
             container.addView(heading)
             if (tab == 3 || tab == 4) {
@@ -1910,7 +1955,7 @@ class MainActivity : Activity() {
                                     page = nextPage
                                     hasMore = result.hasMore && page < 100
                                     browser.append(result.items, hasMore)
-                                    if (tvSearchPanel?.showingResults == true && catalog.size < 12 && hasMore && page < 5)
+                                    if (tvSearchPanel?.showingResults == true && catalog.isEmpty() && hasMore && page < 5)
                                         browser.post { if (continuousCatalog === browser) browser.requestMore(false) }
                                 }
                             },
@@ -1941,7 +1986,7 @@ class MainActivity : Activity() {
                         ?: ContinuousCatalogView.Position(id, 0)
                 }
         browser.show(catalog, hasMore && page < 100, position)
-        if (tvSearchPanel?.showingResults == true && catalog.size < 12 && hasMore && page < 5)
+        if (tvSearchPanel?.showingResults == true && catalog.isEmpty() && hasMore && page < 5)
             browser.post { if (continuousCatalog === browser) browser.requestMore(false) }
         nav.forEach { it.nextFocusDownId = searchInput?.id ?: upper.id }
         searchInput?.nextFocusDownId = browser.grid.id
@@ -2345,7 +2390,7 @@ class MainActivity : Activity() {
             entries += view
             return view
         }
-        fun toggle(label: String, checked: Boolean, change: (Boolean) -> Unit) {
+        fun toggle(label: String, checked: Boolean, change: (Boolean) -> Unit): LinearLayout {
             val view = row().apply {
                 focusStyle(this)
                 setPadding(dp(20), dp(11), dp(14), dp(11))
@@ -2373,6 +2418,7 @@ class MainActivity : Activity() {
             view.setOnClickListener { control.isChecked = !control.isChecked; change(control.isChecked); describe() }
             content.addView(view, lp(-1, -2).apply { bottomMargin = dp(8) })
             entries += view
+            return view
         }
         lateinit var render: (Int) -> Unit
         val buttons = categories.mapIndexed { index, title ->
@@ -2438,11 +2484,16 @@ class MainActivity : Activity() {
                     frame = setting("画面模式  ·  ${library.frameMode.label}") { showFramePicker(frame, false) }
                     lateinit var rotationButton: TextView
                     rotationButton = setting("画面旋转  ·  ${library.videoRotation}°") { showRotationPicker(rotationButton) }
+                    toggle("竖屏播放", library.portraitPlayback) { library.portraitPlayback = it }
+                        .isFocusableInTouchMode = false
                     lateinit var decoder: TextView
                     decoder = setting("解码方式  ·  ${library.videoDecoderMode.label}") { showVideoDecoderPicker(decoder, false) }
+                    lateinit var route: TextView
+                    route = setting("播放线路  ·  ${library.playbackRoute.label}") { showRoutePicker(route, false) }
                     toggle("常驻播放进度", library.alwaysShowProgress) { library.alwaysShowProgress = it }
                     toggle("自动连播", library.autoNext) { library.autoNext = it }
                     toggle("跨季自动连播（需开启自动连播）", library.seasonAutoplay) { library.seasonAutoplay = it }
+                    toggle("看完整部后自动接相关剧单下一部（需开启自动连播）", library.seriesAutoplay) { library.seriesAutoplay = it }
                 }
                 2 -> {
                     lateinit var theme: TextView
@@ -2610,6 +2661,7 @@ class MainActivity : Activity() {
         val trialCapturedAt = android.os.SystemClock.elapsedRealtime()
         val trialMaxQuality = trialSource?.let { playbackMaxQuality(trialEpisodeId) }
         if (!fromRelated) detailTrail.clear()
+        suppressedNextSeriesId = null
         relatedSection = null
         val accountScope = cloudAccount.historyScope
         detailCloudScope = accountScope
@@ -2959,6 +3011,7 @@ class MainActivity : Activity() {
     ) {
         val keepOverlayHidden = screen == "player" && !panel && hud.visibility != View.VISIBLE
         val restoreControls = automaticNext && panel && !playError
+        val restoreTouchControls = touchControls
         val restoreControlTag = if (restoreControls) controls.findFocus()?.tag else null
         if (automaticNext) {
             if (pendingEpisodeTarget != null) return
@@ -2974,6 +3027,7 @@ class MainActivity : Activity() {
         updater.interrupt()
         social.reset()
         val data = detail ?: return
+        if (nextSeriesFor != null && nextSeriesFor != data.series.id) cancelNextSeries()
         var playbackStarted = android.os.SystemClock.elapsedRealtime()
         val keepRecoveryStatus = recovering || (screen == "player" && playError && index == episodeIndex)
         val reuse =
@@ -3043,12 +3097,11 @@ class MainActivity : Activity() {
         playbackHttp = claimedHttp
         video = prefetched?.video
         var firstReady = true
-        var firstFrame = true
         if (!recovering) {
             recovery.reset()
             allowSlowRecovery = false
             waitForEmptyPlaybackModels = false
-            playbackPreparationUntil = android.os.SystemClock.elapsedRealtime() + 20_000
+            playbackPreparationUntil = android.os.SystemClock.elapsedRealtime() + PLAYBACK_PREPARATION_MILLIS
             autoRecoveredPlay = false
         }
         autoRecovery = false
@@ -3061,7 +3114,7 @@ class MainActivity : Activity() {
         group = episodeIndex / 20
         panel = false
         playError = false
-        waitingForFirstFrame = true
+        waitForEpisodeFrame(resetRetry = !recovering)
         hideAutoplayOverlay = (automaticNext || keepOverlayHidden) && !keepRecoveryStatus
         recoveryDisplayActive = keepRecoveryStatus
         relayAttempted = false
@@ -3088,14 +3141,14 @@ class MainActivity : Activity() {
                     layoutInflater.inflate(R.layout.video_player, root, false) as PlayerView else PlayerView(this)).apply {
                     useController = false
                     resizeMode = frameResizeMode()
-                    isFocusable = false
                     setKeepContentOnPlayerReset(true)
                     setShutterBackgroundColor(Color.BLACK)
                     setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                    setOnClickListener { toggleTouchControls() }
+                    isFocusable = false
                 }
             playerView = view
             root.addView(view, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
-            view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyVideoRotation() }
             view.post { if (playerView === view) applyVideoRotation() }
             persistentBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 1000
@@ -3121,19 +3174,10 @@ class MainActivity : Activity() {
                 background = rounded(Color.argb(150, 11, 15, 21))
                 isFocusable = false
             }.also { clock ->
-                root.addView(clock, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
-                    topMargin = (resources.displayMetrics.heightPixels * .05f).toInt()
-                    rightMargin = dp(widthDp() * .05f)
-                })
+                root.addView(clock, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END))
             }
             hud =
                 column().apply {
-                    setPadding(
-                        dp(widthDp() * .05f),
-                        dp(20),
-                        dp(widthDp() * .05f),
-                        (resources.displayMetrics.heightPixels * .05f).toInt(),
-                    )
                     background =
                         GradientDrawable(
                             GradientDrawable.Orientation.TOP_BOTTOM,
@@ -3146,7 +3190,15 @@ class MainActivity : Activity() {
                     ellipsize = TextUtils.TruncateAt.END
                     setTypeface(null, Typeface.BOLD)
                 }
-            hud.addView(playbackTitle)
+            val titleRow = row()
+            titleRow.addView(playbackTitle, lp(0, -2).apply { weight = 1f })
+            touchExit = button("退出全屏") { returnToDetail() }.apply {
+                tag = "exit-fullscreen"
+                minHeight = dp(48)
+                isFocusable = false
+                visibility = View.GONE
+            }.also { titleRow.addView(it, lp(-2, -2)) }
+            hud.addView(titleRow)
             playbackText = text("", 15f, Color.LTGRAY).apply { setPadding(0, dp(10), 0, dp(9)) }
             hud.addView(playbackText)
             progressBar =
@@ -3156,11 +3208,11 @@ class MainActivity : Activity() {
                     progressBackgroundTintList = android.content.res.ColorStateList.valueOf(surface)
                 }
             hud.addView(progressBar, lp(-1, dp(4)))
-            hud.addView(
-                text("观看时 ↑ 上一集  ↓ 下一集  ← → 快退/快进\n确认 暂停/继续并打开菜单 · 菜单键 打开菜单", 13f, Color.LTGRAY).apply {
-                    setPadding(0, dp(12), 0, 0)
-                }
-            )
+            touchSeekBar = buildTouchSeekBar().also { hud.addView(it, lp(-1, dp(48))) }
+            remotePlaybackGuide =
+                text("观看时 ↑ 上一集  ↓ 下一集  ← → 快退/快进\n确认 暂停/继续并打开菜单 · 菜单键 打开菜单", 13f, Color.LTGRAY)
+                    .apply { setPadding(0, dp(12), 0, 0) }
+                    .also { hud.addView(it) }
             controls =
                 column().apply {
                     setPadding(0, dp(12), 0, 0)
@@ -3174,11 +3226,12 @@ class MainActivity : Activity() {
                 },
                 FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM),
             )
+            fitPlaybackOverlay()
         }
         playbackTitle.text = "${data.series.title}  ·  第 ${episodeIndex+1} 集"
         playbackText.text = preparingPlaybackText(recoveryDisplayActive, lastPlaybackFailure, false)
         progressBar.progress = 0
-        progressBar.visibility = View.VISIBLE
+        setTouchOverlayVisible(false)
         main.removeCallbacks(hideHud)
         hud.visibility = if (hideAutoplayOverlay) View.GONE else View.VISIBLE
         updateClock()
@@ -3191,7 +3244,7 @@ class MainActivity : Activity() {
         transportPlay = null
         sleepButton = null
         if (restoreControls) {
-            showPanel()
+            showPanel(touch = restoreTouchControls)
             if (restoreControlTag != null) controls.findViewWithTag<View>(restoreControlTag)?.requestFocus()
         }
         syncMediaSession()
@@ -3199,7 +3252,7 @@ class MainActivity : Activity() {
         var usedPending = false
         work(
             {
-                val remaining = if (slowRecoveryAllowed) 20_000L else
+                val remaining = if (slowRecoveryAllowed) PLAYBACK_PREPARATION_MILLIS else
                     playbackPreparationUntil - android.os.SystemClock.elapsedRealtime()
                 if (remaining <= 0) throw java.net.SocketTimeoutException("播放准备超时")
                 RequestScope.withDeadline(System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(remaining)) {
@@ -3288,14 +3341,14 @@ class MainActivity : Activity() {
                                     playbackText.text = "本集已结束"
                                     showPanel()
                                     if (continueSeason && foreground && !pausedForLifecycle && !sleepStopped && library.autoNext &&
-                                        episodeIndex == data.episodes.lastIndex) finishSeason(data)
+                                        episodeIndex == data.episodes.lastIndex &&
+                                        !finishSeason(data)) finishSeries(data)
                                 }
                             }
                         }
 
                         override fun onRenderedFirstFrame() {
-                            if (active() && firstFrame) {
-                                firstFrame = false
+                            if (active() && waitingForFirstFrame) {
                                 playbackFirstFrame()
                                 android.util.Log.i(
                                     "HongguoTV",
@@ -3341,7 +3394,6 @@ class MainActivity : Activity() {
                                 ) {
                                     playbackStarted = android.os.SystemClock.elapsedRealtime()
                                     firstReady = true
-                                    firstFrame = true
                                 }
                             }
                             if (active()) syncMediaSession()
@@ -3445,6 +3497,7 @@ class MainActivity : Activity() {
         if (
             !foreground ||
                 !p.isPlaying ||
+                waitingForFirstFrame ||
                 !library.autoNext ||
                 playError ||
                 sleepStopped ||
@@ -3639,9 +3692,11 @@ class MainActivity : Activity() {
         autoDowngrades = 0
         pendingSeek = null
         startPosition = 0
+        waitForEpisodeFrame(resetRetry = true)
         playbackReady = p.playbackState == Player.STATE_READY
         episodeDuration = p.duration.coerceAtLeast(0)
         readySince = android.os.SystemClock.elapsedRealtime()
+        playbackPreparationUntil = readySince + PLAYBACK_PREPARATION_MILLIS
         prefetchAttempts = 0
         prefetchAttemptAt = 0
         cancelRecovery()
@@ -3653,6 +3708,7 @@ class MainActivity : Activity() {
             controls.removeAllViews()
             controls.visibility = View.GONE
             panel = false
+            setTouchOverlayVisible(false)
         }
         // Preserve a hidden overlay for both automatic and remote episode switches.
         hideAutoplayOverlay = completed || hud.visibility != View.VISIBLE
@@ -3866,6 +3922,7 @@ class MainActivity : Activity() {
                     )
                     it.setHandleAudioBecomingNoisy(true)
                     it.addAnalyticsListener(diagnostics)
+                    it.setVideoFrameMetadataListener(diagnostics)
                     it.addAnalyticsListener(playbackDriftListener(it))
                     val p = it
                     it.addAnalyticsListener(PlaybackAudioRecovery(p) {
@@ -3922,7 +3979,7 @@ class MainActivity : Activity() {
         playError = false
         panel = false
         quality = "伴机转码 $qualityLabel"
-        progressBar.visibility = View.VISIBLE
+        setTouchOverlayVisible(false)
         playbackText.text = "正在由伴机转码…"
         controls.removeAllViews()
         controls.visibility = View.GONE
@@ -3951,7 +4008,7 @@ class MainActivity : Activity() {
             return
         }
         playbackText.text = "正在由伴机转码…"
-        progressBar.visibility = View.VISIBLE
+        setTouchOverlayVisible(false)
         val requestedId = data.episodes[episodeIndex]
         val ticket = generation
         work(
@@ -3993,7 +4050,7 @@ class MainActivity : Activity() {
                                     playEpisode(episodeIndex + 1, automaticNext = true)
                                 } else if (foreground && requestedAutoplay && !pausedForLifecycle &&
                                     !sleepStopped && library.autoNext && episodeIndex == data.episodes.lastIndex) {
-                                    finishSeason(data)
+                                    if (!finishSeason(data)) finishSeries(data)
                                 }
                             }
                         }
@@ -4232,7 +4289,7 @@ class MainActivity : Activity() {
     private fun playerFailure(problem: Throwable) {
         // 已稳定出画面后的新故障开启新的快速恢复窗口，不能沿用几分钟前的启动截止时间。
         if (!waitingForFirstFrame && !playError) {
-            playbackPreparationUntil = android.os.SystemClock.elapsedRealtime() + 20_000
+            playbackPreparationUntil = android.os.SystemClock.elapsedRealtime() + PLAYBACK_PREPARATION_MILLIS
             allowSlowRecovery = false
             recovery.reset()
         }
@@ -4296,7 +4353,7 @@ class MainActivity : Activity() {
         }
         playError = true
         player?.pause()
-        progressBar.visibility = View.GONE
+        setTouchOverlayVisible(touchControls)
         hud.visibility = View.VISIBLE
         controls.removeAllViews()
         controls.visibility = View.VISIBLE
@@ -4362,6 +4419,80 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun fitPlaybackOverlay() {
+        val side = dp(widthDp() * .05f)
+        val bottom = (resources.displayMetrics.heightPixels * .05f).toInt()
+        hud.setPadding(side, dp(20), side, bottom)
+        playbackClock?.let { clock ->
+            val params = clock.layoutParams as FrameLayout.LayoutParams
+            params.topMargin = bottom
+            params.rightMargin = side
+            clock.layoutParams = params
+        }
+    }
+
+    private fun toggleTouchControls() {
+        if (!foreground || screen != "player" || playerModalOpen()) return
+        when {
+            playError || recoveryDisplayActive -> setTouchOverlayVisible(true)
+            episodePanel != null -> episodePanel?.dismiss()
+            panel && touchControls -> if (waitingForFirstFrame) hidePanel() else hidePlaybackOverlay()
+            else -> showPanel(touch = true)
+        }
+    }
+
+    private fun setTouchOverlayVisible(touch: Boolean) {
+        touchControls = touch
+        val showSeek = touch && !playError && !recoveryDisplayActive
+        if (!showSeek) touchSeekMediaId = null
+        touchSeekBar?.visibility = if (showSeek) View.VISIBLE else View.GONE
+        touchExit?.visibility = if (touch || playError || recoveryDisplayActive) View.VISIBLE else View.GONE
+        remotePlaybackGuide?.visibility = if (touch) View.GONE else View.VISIBLE
+        if (::progressBar.isInitialized)
+            progressBar.visibility = if (showSeek || playError) View.GONE else View.VISIBLE
+    }
+
+    private fun buildTouchSeekBar(): SeekBar =
+        SeekBar(this).apply {
+            max = 1000
+            tag = "touch-playback-progress"
+            contentDescription = "播放进度"
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(surface)
+            thumbTintList = android.content.res.ColorStateList.valueOf(accent)
+            isFocusable = false
+            isEnabled = false
+            visibility = View.GONE
+            setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_CANCEL) touchSeekMediaId = null
+                false
+            }
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onStartTrackingTouch(bar: SeekBar) {
+                    touchSeekMediaId = player?.currentMediaItem?.mediaId
+                }
+
+                override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    if (touchSeekMediaId != null) updatePlaybackText()
+                    else if (!bar.isPressed) seekFromTouch(bar)
+                }
+
+                override fun onStopTrackingTouch(bar: SeekBar) {
+                    val mediaId = touchSeekMediaId
+                    touchSeekMediaId = null
+                    if (mediaId != null && player?.currentMediaItem?.mediaId == mediaId) seekFromTouch(bar)
+                    else updatePlaybackText()
+                }
+            })
+        }
+
+    private fun seekFromTouch(bar: SeekBar) {
+        if (bar !== touchSeekBar || !touchControls || !bar.isEnabled || !bar.isShown) return
+        val duration = player?.duration ?: return
+        seekTo(duration * bar.progress / bar.max)
+    }
+
     private fun hidePlaybackOverlay() {
         main.removeCallbacks(hideHud)
         if (waitingForFirstFrame && !playError && !hideAutoplayOverlay) {
@@ -4369,6 +4500,7 @@ class MainActivity : Activity() {
             return
         }
         panel = false
+        setTouchOverlayVisible(false)
         controls.visibility = View.GONE
         controls.clearFocus()
         hud.visibility = View.GONE
@@ -4376,9 +4508,80 @@ class MainActivity : Activity() {
         updateClock()
     }
 
-    // 只有真正输出首帧才清除恢复原因，READY 不代表屏幕已经出画面。
+    private fun waitForEpisodeFrame(resetRetry: Boolean) {
+        waitingForFirstFrame = true
+        resetFirstFrameObservation()
+        if (resetRetry) firstFrameRetried = false
+    }
+
+    private fun resetFirstFrameObservation() {
+        firstFrameWaitSince = null
+        firstFrameProgress = null
+    }
+
+    private fun recoverStalledFirstFrame(
+        p: ExoPlayer,
+        now: Long,
+        counters: DecoderCounters?,
+        videoFrameSequence: Long,
+    ): Boolean {
+        val state = p.playbackState
+        if (!waitingForFirstFrame || playError || video == null || relaySessionId != null ||
+            !p.playWhenReady || p.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
+            episodePanel != null || playerModalOpen() || pendingSeek != null || pendingEpisodeTarget != null ||
+            p.currentMediaItem?.mediaId != detail?.episodes?.getOrNull(episodeIndex) ||
+            (state != Player.STATE_BUFFERING && state != Player.STATE_READY)
+        ) {
+            resetFirstFrameObservation()
+            return false
+        }
+        // Keep a short baseline because the playhead and the renderer can advance on different ticks.
+        val previous = firstFrameProgress
+        val current = FirstFrameProgress(
+            counters, counters?.renderedOutputBufferCount ?: 0, videoFrameSequence, p.currentPosition, now,
+        )
+        if (previous == null || current.positionMs < previous.positionMs ||
+            now - previous.sampledAt > FIRST_FRAME_PROGRESS_WINDOW_MILLIS
+        ) {
+            firstFrameProgress = current
+        } else {
+            val countersAdvanced = counters != null && counters === previous.counters && current.frames > previous.frames
+            val videoFramesAdvanced = current.videoFrameSequence - previous.videoFrameSequence >= 2
+            if (current.positionMs > previous.positionMs && (countersAdvanced || videoFramesAdvanced)) {
+                android.util.Log.i("HGPlayback", "Video progress confirmed without first-frame callback episode=${episodeIndex + 1}")
+                playbackFirstFrame()
+                return false
+            }
+        }
+        val buffered = p.bufferedPosition
+        val since = firstFrameWaitSince
+        if (since == null || (state == Player.STATE_BUFFERING && buffered > firstFrameBufferedPosition)) {
+            firstFrameWaitSince = now
+            firstFrameBufferedPosition = buffered
+            return false
+        }
+        if (now - since < FIRST_FRAME_STALL_MILLIS) return false
+
+        // A reused renderer can retain the previous frame even when Media3 reports READY.
+        // Retry the same episode once with a fresh decoder and the original start position.
+        val failure = "视频首帧超时"
+        playbackReady = false
+        if (firstFrameRetried) {
+            playerFailure(PlaybackException(failure, null, PlaybackException.ERROR_CODE_TIMEOUT))
+        } else {
+            firstFrameRetried = true
+            lastPlaybackFailure = failure
+            playbackPreparationUntil = now + PLAYBACK_PREPARATION_MILLIS
+            android.util.Log.w("HGPlayback", "Restarting episode=${episodeIndex + 1} after first-frame stall state=$state")
+            playEpisode(episodeIndex, startPosition, recovering = true, recreateView = true)
+        }
+        return true
+    }
+
+    // 收到首帧回调或观测到视频实际出帧后，结束起播等待。
     private fun playbackFirstFrame() {
         waitingForFirstFrame = false
+        resetFirstFrameObservation()
         recoveryDisplayActive = false
         allowSlowRecovery = false
         waitForEmptyPlaybackModels = false
@@ -4405,7 +4608,7 @@ class MainActivity : Activity() {
         waitingForFirstFrame = false
         recoveryDisplayActive = false
         playError = true
-        progressBar.visibility = View.GONE
+        setTouchOverlayVisible(touchControls)
         playbackText.text = "$lastPlaybackFailure\n恢复已取消，观看位置已保留。"
         controls.removeAllViews()
         addButton(controls, "立即重试") { playEpisode(episodeIndex, retryPosition, retryAutoplay) }
@@ -4430,9 +4633,16 @@ class MainActivity : Activity() {
 
     private fun updatePlaybackText() {
         updatePersistentProgress()
-        transportPlay?.text = if (player?.playWhenReady == true) "暂停" else "播放"
+        val p = player
+        transportPlay?.text = if (p?.playWhenReady ?: requestedAutoplay) "暂停" else "播放"
         sleepButton?.text = "定时 ${sleepTimer.label()}"
         if (screen != "player" || playError) return
+        val duration = p?.duration?.coerceAtLeast(0) ?: 0L
+        val touchSeek = touchSeekBar?.takeIf { it.visibility == View.VISIBLE }
+        touchSeek?.apply {
+            isEnabled = playbackReady && duration > 0 && p?.isCurrentMediaItemSeekable == true
+            if (touchSeekMediaId == null) progress = PlaybackProgressDisplay.value(currentPosition(), duration)
+        }
         if (waitingForFirstFrame && !sleepStopped) {
             playbackText.text = if (!requestedAutoplay && playbackReady)
                 (if (recoveryDisplayActive) "$lastPlaybackFailure\n" else "") + "已准备好 · 保持暂停，按播放开始"
@@ -4449,9 +4659,10 @@ class MainActivity : Activity() {
                     if (video == null) "正在获取播放地址…" else "正在缓冲…"
             return
         }
-        val p = player ?: return
-        val duration = p.duration.coerceAtLeast(0)
-        val position = pendingSeek ?: p.currentPosition
+        if (p == null) return
+        val position = if (touchSeek?.isEnabled == true && touchSeekMediaId != null &&
+            touchSeekMediaId == p.currentMediaItem?.mediaId
+        ) duration * touchSeek.progress / touchSeek.max else pendingSeek ?: p.currentPosition
         val state =
             when {
                 p.playbackState == Player.STATE_BUFFERING -> "缓冲中"
@@ -4610,14 +4821,19 @@ class MainActivity : Activity() {
     }
 
     private fun applyVideoRotation() {
-        val view=playerView ?: return
-        if(root.width<=0 || root.height<=0) return
-        val canvas=VideoRotation.canvas(root.width,root.height,library.videoRotation)
-        val params=view.layoutParams as FrameLayout.LayoutParams
-        if(params.width!=canvas.width || params.height!=canvas.height) {
-            params.width=canvas.width; params.height=canvas.height; params.gravity=Gravity.CENTER; view.layoutParams=params
+        val view = playerView ?: return
+        if (root.width <= 0 || root.height <= 0) return
+        val rotation = library.videoRotation
+        val canvas = if (rotation % 180 != 0) VideoRotation.canvas(root.width, root.height, rotation) else null
+        val width = canvas?.width ?: ViewGroup.LayoutParams.MATCH_PARENT
+        val height = canvas?.height ?: ViewGroup.LayoutParams.MATCH_PARENT
+        val params = view.layoutParams as FrameLayout.LayoutParams
+        if (params.width != width || params.height != height) {
+            params.width = width
+            params.height = height
+            view.layoutParams = params
         }
-        view.rotation=library.videoRotation.toFloat()
+        view.rotation = rotation.toFloat()
     }
     private fun showRotationPicker(anchor: TextView) {
         tvTools.choose("画面旋转 · 仅旋转视频",VideoRotation.options.map { "${it}°" },anchor,{ index ->
@@ -4706,52 +4922,93 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showPanel() {
+    private fun showPanel(touch: Boolean = touchControls) {
         seasonBanner?.visibility = View.GONE
         if (playError || recoveryDisplayActive) return
         if (episodePanel != null) { showHud(); return }
         cancelEpisodeSwitch()
         val focusedTag = controls.findFocus()?.tag
         panel = true
+        setTouchOverlayVisible(touch)
         showHud()
         controls.visibility = View.VISIBLE
         controls.removeAllViews()
         val primary = row()
         controls.addView(primary)
+        val rows = mutableListOf(primary)
+        val portrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+        val secondary = if (portrait) {
+            row().also {
+                controls.addView(it)
+                rows += it
+            }
+        } else primary
         fun item(row: LinearLayout, title: String, key: String, action: () -> Unit): TextView =
             PlaybackIconButton(this, key).apply {
                 text = title
                 tag = key
+                // Focusable-in-touch-mode views can spend the first tap acquiring focus.
+                if (touch) isFocusableInTouchMode = false
                 setOnClickListener { action() }
-                row.addView(this, LinearLayout.LayoutParams(dp(64), dp(52)).apply { rightMargin = dp(16) })
+                val params = if (portrait) lp(0, dp(52)).apply { weight = 1f }
+                    else lp(dp(64), dp(52)).apply { rightMargin = dp(16) }
+                row.addView(this, params)
             }
         val play = item(primary, if (requestedAutoplay) "暂停" else "播放", "transport-play") {
             val play = !(player?.playWhenReady ?: requestedAutoplay)
             episodePanel?.dismiss()
             requestPlayback(play)
-            hidePanel()
+            if (!touch) hidePanel()
         }.also { transportPlay = it }
         lateinit var episodes: TextView
         episodes = item(primary, "选集", "episodes") { showEpisodePanel(episodes) }
         lateinit var speed: TextView
         speed = item(primary, "倍速 ${PlaybackSpeed.label(library.playbackSpeed)}", "speed") { showSpeedPicker(speed) }
         lateinit var danmaku: TextView
-        danmaku = item(primary, "弹幕设置", "danmaku") { social.settings(danmaku) }
+        danmaku = item(secondary, "弹幕设置", "danmaku") { social.settings(danmaku) }
         lateinit var comments: TextView
-        comments = item(primary, "本集评论", "comments") { social.showComments(comments) }
+        comments = item(secondary, "本集评论", "comments") { social.showComments(comments) }
         lateinit var more: TextView
-        more = item(primary, "更多设置", "playback-settings") { showPlaybackSettings(more) }
-        val rows = mutableListOf(primary)
-        if (nextSeasonWork != null) {
+        more = item(secondary, "更多设置", "playback-settings") { showPlaybackSettings(more) }
+        val upcoming = nextSeriesCandidate
+        if (upcoming != null || nextSeasonWork != null) {
             val seasonal = row()
             controls.addView(seasonal)
             rows += seasonal
-            addButton(seasonal, "取消本次跨季连播") {
-                seasonSuppressed = true
-                cancelNextSeason()
-                showPanel()
+            if (upcoming != null) {
+                addButton(seasonal, "直接播放《${upcoming.title}》") {
+                    saveProgress()
+                    releasePlayer()
+                    openDetail(upcoming, resume = true, fromRelated = true)
+                }.apply { tag = "play-next-series" }
+                if (library.seriesAutoplay && library.autoNext) {
+                    addButton(seasonal, "取消本次接播") {
+                        suppressedNextSeriesId = detail?.series?.id
+                        cancelNextSeries()
+                        showPanel()
+                    }.apply { tag = "cancel-next-series" }
+                }
+            }
+            if (nextSeasonWork != null) {
+                addButton(seasonal, "取消本次跨季连播") {
+                    seasonSuppressed = true
+                    cancelNextSeason()
+                    showPanel()
+                }.apply { tag = "cancel-next-season" }
+            }
+            for (i in 0 until seasonal.childCount) {
+                val button = seasonal.getChildAt(i) as TextView
+                button.setSingleLine(true)
+                button.ellipsize = TextUtils.TruncateAt.END
+                if (portrait) {
+                    button.layoutParams = (button.layoutParams as LinearLayout.LayoutParams).apply {
+                        width = 0
+                        weight = 1f
+                    }
+                } else button.maxWidth = dp(300)
             }
         }
+        maybePrepareSeries()
         // Explicit paths keep focus inside the menu; episode shortcuts belong to fullscreen playback.
         val buttons = rows.map { row -> (0 until row.childCount).map { row.getChildAt(it) }.filter { it.isFocusable } }
         buttons.forEachIndexed { r, cells -> cells.forEachIndexed { c, view ->
@@ -4767,32 +5024,74 @@ class MainActivity : Activity() {
     private fun showPlaybackSettings(anchor: TextView) {
         tvTools.choose("更多设置", listOf(
             "清晰度 ${library.maxQuality}P", "解码方式 ${library.videoDecoderMode.label}",
+            "播放线路 ${library.playbackRoute.label}",
             "画面 ${library.frameMode.label}",
             "定时 ${sleepTimer.label()}", "从头播放", "高级设置",
             "画面旋转 ${library.videoRotation}°",
             "常驻播放进度 ${if (library.alwaysShowProgress) "开启" else "关闭"}",
             "播放信息",
             "自动降低清晰度 ${if (library.autoQualityDowngrade) "开启" else "关闭"}",
+            "播放方向 ${if (library.portraitPlayback) "竖屏" else "横屏"}",
         ), anchor, { choice ->
             main.post {
                 if (screen == "player" && anchor.isAttachedToWindow) when (choice) {
                     0 -> showQualityPicker(anchor, true)
                     1 -> showVideoDecoderPicker(anchor, true)
-                    2 -> showFramePicker(anchor, true)
-                    3 -> showSleepPicker(anchor)
-                    4 -> { seekTo(0); hidePanel() }
-                    5 -> showAdvancedPlaybackSettings(anchor)
-                    6 -> showRotationPicker(anchor)
-                    7 -> { library.alwaysShowProgress = !library.alwaysShowProgress; updatePersistentProgress(); showPlaybackSettings(anchor) }
-                    9 -> setAutoQualityDowngrade(!library.autoQualityDowngrade, true)
-                    8 -> {
+                    2 -> showRoutePicker(anchor, true)
+                    3 -> showFramePicker(anchor, true)
+                    4 -> showSleepPicker(anchor)
+                    5 -> { seekTo(0); hidePanel() }
+                    6 -> showAdvancedPlaybackSettings(anchor)
+                    7 -> showRotationPicker(anchor)
+                    8 -> { library.alwaysShowProgress = !library.alwaysShowProgress; updatePersistentProgress(); showPlaybackSettings(anchor) }
+                    10 -> setAutoQualityDowngrade(!library.autoQualityDowngrade, true)
+                    11 -> {
+                        library.portraitPlayback = !library.portraitPlayback
+                        applyPlaybackOrientation()
+                    }
+                    9 -> {
                         val format = if (playbackReady) player?.videoFormat else null
                         val decoder = if (playbackReady) playerDiagnostics?.videoDecoder else null
                         tvTools.info("播放信息", playbackVideoInfo(quality, format, decoder) + "\n" + playbackAudioInfo(), anchor)
                     }
                 }
             }
-        })
+        }, focusInTouchMode = !touchControls)
+    }
+
+    /**
+     * 线路切换：默认「自动」按健康度轮换；固定某条线路后全部播放请求只走该线路。
+     * 标签实时标注每条线路的健康状态，正在播放时切换立即重载当前集。
+     */
+    private fun showRoutePicker(anchor: TextView, inPlayer: Boolean) {
+        val tags = PlaybackRouteTag.entries
+        val session = PlaybackDeviceSession.shared
+        val labels = tags.map { tag ->
+            if (tag == PlaybackRouteTag.AUTO) tag.label
+            else {
+                val health = when (session.routeHealthy(tag)) {
+                    true -> "可用"
+                    false -> "暂时不可用"
+                    null -> "待检测"
+                }
+                "${tag.label}  ·  $health"
+            }
+        }
+        fun selectRoute(tag: PlaybackRouteTag) {
+            if (tag == library.playbackRoute) return
+            library.playbackRoute = tag
+            recentPlaybackSources.clear()
+            if (!inPlayer) anchor.text = "播放线路  ·  ${tag.label}"
+            else if (screen == "player" && anchor.isAttachedToWindow) {
+                cancelPrefetchState(keepPrepared = false)
+                playEpisode(episodeIndex, currentPosition(), player?.playWhenReady ?: requestedAutoplay, recreateView = true)
+            }
+        }
+        tvTools.choose("播放线路", labels, anchor, { selectRoute(tags[it]) },
+            selected = library.playbackRoute.ordinal,
+            extra = if (library.playbackRoute != PlaybackRouteTag.AUTO) "恢复自动" else null,
+            onExtra = { selectRoute(PlaybackRouteTag.AUTO) },
+            onBack = if (inPlayer) ({ showPlaybackSettings(anchor) }) else null)
     }
 
     private fun showAdvancedPlaybackSettings(anchor: TextView) {
@@ -4919,6 +5218,8 @@ class MainActivity : Activity() {
                         data.episodes.indexOf(it.episodeId).takeIf { n -> n >= 0 }
                     },
                 lastCompleted = library.progress(data.series.id)?.completed == true,
+                columns = if (resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT) 5 else 10,
+                touchMode = touchControls,
             )
         episodePanel = next
         next.show(controls, anchor)
@@ -4929,6 +5230,7 @@ class MainActivity : Activity() {
         if (playError) return
         episodePanel?.dismiss()
         panel = false
+        setTouchOverlayVisible(false)
         controls.visibility = View.GONE
         controls.clearFocus()
         showHud()
@@ -4993,7 +5295,7 @@ class MainActivity : Activity() {
         if (!library.seasonAutoplay || !library.autoNext || seasonSuppressed || seasonPending || !foreground) return
         seasonPending = true
         val token = ++seasonGeneration
-        work({ RelatedWorks.nextSeason(current.series, repository.related(current.series.id)) }, { next ->
+        work({ RelatedWorks.nextSeason(current.series, repository.related(current.series.id)) { repository.related(it) } }, { next ->
             if (token != seasonGeneration || !foreground || detail?.series?.id != current.series.id) return@work
             nextSeasonWork = next
             if (next != null) {
@@ -5012,10 +5314,10 @@ class MainActivity : Activity() {
         }, { if (token == seasonGeneration) nextSeasonWork = null })
     }
 
-    private fun finishSeason(current: Detail) {
-        val next = nextSeasonWork ?: return
+    private fun finishSeason(current: Detail): Boolean {
+        val next = nextSeasonWork ?: return false
         if (!foreground || seasonSuppressed || !library.seasonAutoplay || !library.autoNext ||
-            sleepStopped || pausedForLifecycle || detail?.series?.id != current.series.id) return
+            sleepStopped || pausedForLifecycle || detail?.series?.id != current.series.id) return false
         val token = seasonGeneration
         playbackText.text = "正在加载下一季…"
         work({ repository.detail(next.series.id) }, { result ->
@@ -5031,10 +5333,85 @@ class MainActivity : Activity() {
             playbackText.text = "下一季暂时无法加载，请稍后手动选择"
             showPanel()
         } })
+        return true
+    }
+
+    private fun cancelNextSeries() {
+        nextSeriesScope?.cancel()
+        nextSeriesScope = null
+        nextSeriesCandidate = null
+        nextSeriesFor = null
+        nextSeriesResolved = false
+        retryNextSeriesAt = 0L
+    }
+
+    /** Resolve related works after startup, without replacing foreground playback work. */
+    private fun maybePrepareSeries() {
+        val current = detail ?: return
+        val p = player ?: return
+        if (!library.seriesAutoplay || !library.autoNext || !foreground || screen != "player" ||
+            !playbackReady || waitingForFirstFrame || playError || pendingEpisodeTarget != null ||
+            suppressedNextSeriesId == current.series.id
+        ) return
+        val bufferNeeded = minOf(5_000L, (p.duration - p.currentPosition).coerceAtLeast(0L))
+        if (!panel && (!p.isPlaying || p.totalBufferedDuration < bufferNeeded)) return
+        if (nextSeriesFor != current.series.id) {
+            cancelNextSeries()
+            nextSeriesFor = current.series.id
+        }
+        if (nextSeriesResolved || nextSeriesScope != null ||
+            android.os.SystemClock.elapsedRealtime() < retryNextSeriesAt
+        ) return
+        val scope = RequestScope()
+        nextSeriesScope = scope
+        io.submit {
+            val result = runCatching {
+                scope.run {
+                    RequestScope.withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)) {
+                        repository.related(current.series.id)
+                    }
+                }
+            }
+            main.post {
+                if (nextSeriesScope !== scope) return@post
+                nextSeriesScope = null
+                if (!foreground || screen != "player" || detail?.series?.id != current.series.id) return@post
+                result.onSuccess { rows ->
+                    nextSeriesResolved = true
+                    nextSeriesCandidate = RelatedWorks.nextSeries(
+                        current.series, rows.filterNot { alreadyFinished(it.series) },
+                    )?.series
+                    if (nextSeriesCandidate != null && panel && !playerModalOpen() && pendingEpisodeTarget == null)
+                        showPanel()
+                }.onFailure {
+                    retryNextSeriesAt = android.os.SystemClock.elapsedRealtime() + 60_000
+                }
+            }
+        }
+    }
+
+    private fun alreadyFinished(series: Series): Boolean {
+        if (library.watched(series.id)) return true
+        val total = EpisodeSummary.total(series.badge)
+        val progress = library.progress(series.id) ?: return false
+        return total > 0 && progress.completed && progress.episodeIndex + 1 >= total
+    }
+
+    /** 整部播完且跨季没有接手时，继续播放相关剧单中的候选。 */
+    private fun finishSeries(current: Detail): Boolean {
+        val next = nextSeriesCandidate ?: return false
+        if (!library.seriesAutoplay || !library.autoNext || seasonSuppressed ||
+            !foreground || sleepStopped || pausedForLifecycle ||
+            suppressedNextSeriesId == current.series.id || alreadyFinished(next) ||
+            detail?.series?.id != current.series.id) return false
+        releasePlayer()
+        openDetail(next, resume = true, fromRelated = true)
+        return true
     }
 
     private fun releasePlayer(keepPrepared: Boolean = false) {
         cancelNextSeason()
+        cancelNextSeries()
         social.reset()
         cancelRecovery()
         cancelPrefetchState(keepPrepared)
@@ -5052,6 +5429,7 @@ class MainActivity : Activity() {
         main.removeCallbacks(hideHud)
         main.removeCallbacks(seekRunnable)
         pendingSeek = null
+        touchSeekMediaId = null
         playerListener?.let { player?.removeListener(it) }
         playerListener = null
         player?.removeListener(bufferingIndicator)
@@ -5091,6 +5469,10 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun confirmExit() {
+        tvTools.confirm("退出应用", "确定退出？", currentFocus) { finish() }
+    }
+
     private fun goBack() {
         if (!library.isLoaded) {
             finish()
@@ -5103,7 +5485,7 @@ class MainActivity : Activity() {
         }
         // Navigation is the outermost level on every page, including the scan action.
         if (screen == "catalog" && catalogShell?.hasNavigationFocus == true) {
-            tvTools.confirm("退出hongguoTV", "确定退出？", currentFocus) { finish() }
+            confirmExit()
             return
         }
         if (screen == "catalog" && tab == 6) {
@@ -5263,14 +5645,22 @@ class MainActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 
-    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+    private fun applyPlaybackOrientation() {
+        val orientation = if (screen == "player" && library.portraitPlayback)
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        if (requestedOrientation != orientation) requestedOrientation = orientation
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (!library.isLoaded) return
         when (screen) {
             "player" -> {
-                val position = currentPosition()
-                val autoplay = player?.playWhenReady == true && !pausedForLifecycle
-                playEpisode(episodeIndex, position, autoplay)
+                fitPlaybackOverlay()
+                if (panel && !playerModalOpen()) {
+                    episodePanel?.dismiss()
+                    showPanel()
+                }
             }
             "detail" -> if (detail != null) showDetail(false)
             else -> showCatalog()
@@ -5346,7 +5736,9 @@ class MainActivity : Activity() {
         playerBackDownTime = null
         gradualPreloader?.pause()
         stallGuard.suspendObservation()
+        resetFirstFrameObservation()
         cancelNextSeason()
+        cancelNextSeries()
         searchSuggestions?.cancel()
         social.foreground(false)
         updater.pause()
