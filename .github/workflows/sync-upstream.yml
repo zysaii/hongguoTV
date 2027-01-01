@@ -20,11 +20,6 @@ jobs:
         with:
           # 必须获取完整历史记录，否则无法与上游合并
           fetch-depth: 0
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
           # 使用 PAT 替代默认 token，这样推送的 commit/tag 才能触发其他 Actions
           token: ${{ secrets.PAT_TOKEN }}
 
@@ -33,15 +28,20 @@ jobs:
           UPSTREAM_URL: https://github.com/N3urda/hongguoTV.git
           BRANCH: main
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          
-          git remote add upstream "$UPSTREAM_URL"
+
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream "$UPSTREAM_URL"
+          else
+            git remote add upstream "$UPSTREAM_URL"
+          fi
           # 连同上游的 tags 一起拉取
           git fetch upstream --tags
           git checkout "$BRANCH"
           git merge "upstream/$BRANCH" --no-edit
-          
-          # 推送代码和新增的 tags（新 tag 会直接触发原有的 Release 工作流）
+
+          # 推送代码和新增的 tags（新 tag 会直接触发 fork-release 工作流）
           git push origin "$BRANCH"
           git push origin --tags
