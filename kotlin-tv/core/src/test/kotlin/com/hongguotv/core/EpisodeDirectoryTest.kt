@@ -240,4 +240,27 @@ class EpisodeDirectoryTest {
         assertEquals(ids, repo.detail(seriesId).episodes)
         assertEquals(2, requests.size)
     }
+
+    @Test fun missingWebDataUsesDirectoryAndSelectedCard() {
+        val series = Series(seriesId, "测试", "cover", badge = "全 5 集")
+        for (warm in listOf(true, false)) {
+            val requests = mutableListOf<Request>()
+            val repo = repository(requests) {
+                if (it.url.encodedPath == "/detail") "<html></html>" else directory()
+            }
+            if (warm) repo.warmDetail(seriesId)
+            assertEquals(Detail(series, ids), repo.detail(series))
+            assertEquals(2, requests.size)
+        }
+    }
+    @Test fun emptyDetailPageRecoversSelectedSeries() {
+        val series = Series(seriesId, "测试", "cover", badge = "全 5 集")
+        val requests = mutableListOf<Request>()
+        val repo = repository(requests) {
+            if (it.url.encodedPath == "/detail") """<script>_ROUTER_DATA={"loaderData":{"detail_page":{}}};</script>"""
+            else directory()
+        }
+        assertEquals(Detail(series, ids), repo.detail(series))
+        assertEquals(2, requests.size)
+    }
 }
